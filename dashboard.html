@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flip Inquiry Agent</title>
+<style>
+  :root {
+    --bg: #f4f5f7; --card: #fff; --text: #111827; --muted: #6b7280; --line: #e5e7eb;
+    --green: #16a34a; --blue: #2563eb; --amber: #d97706; --red: #dc2626; --gray: #9ca3af;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; justify-content: space-between;
+           padding: 16px 24px; background: var(--card); border-bottom: 1px solid var(--line); }
+  h1 { margin: 0; font-size: 18px; }
+  h2 { margin: 0; font-size: 15px; }
+  main { padding: 20px 24px 40px; display: grid; gap: 20px; max-width: 1400px; }
+  .muted { color: var(--muted); }
+  .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .spread { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
+  .tone-green { --c: var(--green); --soft: #dcfce7; --ink: #166534; }
+  .tone-blue  { --c: var(--blue);  --soft: #dbeafe; --ink: #1e40af; }
+  .tone-amber { --c: var(--amber); --soft: #fef3c7; --ink: #92400e; }
+  .tone-red   { --c: var(--red);   --soft: #fee2e2; --ink: #991b1b; }
+  .tone-gray  { --c: var(--gray);  --soft: #f3f4f6; --ink: #374151; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px;
+          font-size: 12px; font-weight: 600; background: var(--soft, #f3f4f6); color: var(--ink, #374151); }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--c, var(--gray)); flex: none; }
+  .tone-blue .dot { animation: pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: .35; } }
+  .banner { padding: 10px 14px; border-radius: 8px; font-weight: 600; background: var(--soft); color: var(--ink); }
+  .summary { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 12px; }
+  @media (max-width: 1100px) { .summary { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+  @media (max-width: 560px) { .summary { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .stat { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .stat b { display: block; font-size: 26px; line-height: 1.2; color: var(--c, var(--text)); }
+  .stat span { color: var(--muted); font-size: 12px; }
+  .devices { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px; }
+  .device { background: var(--card); border: 1px solid var(--line); border-left: 4px solid var(--c, var(--gray));
+            border-radius: 10px; padding: 14px; display: grid; gap: 8px; }
+  .device .serial { font-weight: 700; font-size: 15px; word-break: break-all; }
+  .device .detail { font-size: 13px; }
+  .device .error { font-size: 13px; color: var(--red); }
+  .device .meta { font-size: 12px; color: var(--muted); }
+  .counts { display: flex; gap: 14px; font-size: 12px; }
+  .counts b { font-size: 14px; }
+  .empty { background: var(--card); border: 1px dashed var(--line); border-radius: 10px; padding: 24px; text-align: center; }
+  button { font: inherit; font-size: 13px; padding: 6px 12px; border-radius: 6px; border: 1px solid var(--line);
+           background: var(--card); color: var(--text); cursor: pointer; }
+  button:hover:not(:disabled) { background: #f9fafb; }
+  button:disabled { opacity: .5; cursor: default; }
+  button.warn { border-color: #fcd34d; background: #fffbeb; color: #92400e; }
+  button.go { border-color: #86efac; background: #f0fdf4; color: #166534; }
+  button.switch { position: relative; display: inline-flex; align-items: center; justify-content: center;
+                  width: 76px; height: 34px; padding: 0; border: none; border-radius: 999px;
+                  font-weight: 800; letter-spacing: .04em; color: #fff; }
+  button.switch.on { background: var(--green); }
+  button.switch.off { background: #9ca3af; }
+  button.switch:hover:not(:disabled) { filter: brightness(.95); }
+  button.switch .knob { position: absolute; top: 4px; width: 26px; height: 26px; border-radius: 50%; background: #fff; }
+  button.switch.on .knob { right: 4px; }
+  button.switch.off .knob { left: 4px; }
+  button.switch.on .switch-label { padding-right: 24px; }
+  button.switch.off .switch-label { padding-left: 24px; }
+  .log { background: var(--card); border: 1px solid var(--line); border-radius: 10px; max-height: 420px; overflow: auto; }
+  .log table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .log td { padding: 6px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  .log td:first-child { white-space: nowrap; color: var(--muted); width: 1%; }
+  .log tr.WARNING td:nth-child(2) { color: var(--amber); }
+  .log tr.ERROR td:nth-child(2), .log tr.CRITICAL td:nth-child(2) { color: var(--red); font-weight: 600; }
+  label { font-size: 13px; color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Flip Inquiry Agent</h1>
+    <div class="muted" id="identity">Memuat…</div>
+  </div>
+  <div class="row" id="health"></div>
+</header>
+
+<main>
+  <div class="banner tone-red" id="offline" hidden>Agent tidak merespons. Data di bawah adalah data terakhir.</div>
+  <div class="banner tone-amber" id="paused-banner" hidden>Semua HP sedang Off. Tidak ada inquiry baru yang diambil.</div>
+  <div class="banner tone-red" id="adb-banner" hidden></div>
+
+  <section class="summary" id="summary"></section>
+
+  <section>
+    <div class="spread" style="margin-bottom: 10px">
+      <h2>HP dan emulator</h2>
+      <div class="row">
+        <button class="warn" data-global="pause-all">Off semua</button>
+        <button class="go" data-global="resume-all">On semua</button>
+      </div>
+    </div>
+    <div class="devices" id="devices"></div>
+  </section>
+
+  <section>
+    <div class="spread" style="margin-bottom: 10px">
+      <h2>Log terbaru</h2>
+      <label><input type="checkbox" id="warnings-only"> Hanya peringatan dan error</label>
+    </div>
+    <div class="log"><table><tbody id="log"></tbody></table></div>
+  </section>
+</main>
+
+<script>
+  const STATUS = {
+    ready:        ["Siap", "tone-green"],
+    busy:         ["Sedang lookup", "tone-blue"],
+    checking:     ["Mengecek", "tone-amber"],
+    starting:     ["Memulai", "tone-amber"],
+    not_ready:    ["Bermasalah", "tone-red"],
+    paused:       ["Off", "tone-gray"],
+    stopping:     ["Berhenti", "tone-gray"],
+    disconnected: ["Terlepas", "tone-red"],
+    unauthorized: ["Belum diizinkan", "tone-red"],
+    offline:      ["Offline", "tone-red"],
+    ignored:      ["Tidak dipakai", "tone-gray"],
+  };
+
+  const ERRORS = {
+    starting: "Baru mulai",
+    paused: "Dimatikan dari dashboard",
+    agent_stopped: "Agent berhenti",
+    no_device: "HP tidak terlihat oleh adb",
+    adb_missing: "adb tidak ditemukan di komputer ini",
+    adb_failed: "Perintah adb gagal",
+    adb_timeout: "adb tidak merespons",
+    device_locked: "HP terkunci, buka kuncinya",
+    flip_missing: "Aplikasi Flip belum terpasang",
+    flip_not_ready: "Flip tidak sampai ke Beranda (belum login atau ada popup?)",
+    flip_error: "Flip minta coba lagi",
+    ui_timeout: "Layar Flip tidak sesuai atau terlalu lambat",
+    ui_not_found: "Tombol atau kolom di Flip tidak ketemu",
+    ui_dump_failed: "Gagal membaca layar HP",
+    typing_mismatch: "Nomor rekening tidak terketik dengan benar",
+    name_not_found: "Nama pemilik tidak terbaca",
+    lookup_timeout: "Lookup melewati batas waktu",
+    lookup_crashed: "lookup.py berhenti tanpa hasil",
+    lookup_failed: "Lookup gagal",
+  };
+
+  const DETAIL = {
+    paused: () => "Off, tidak mengambil inquiry baru",
+    starting: () => "Menyiapkan worker",
+    stopping: () => "Menyelesaikan pekerjaan terakhir",
+    disconnected: () => "Tidak terlihat di adb devices",
+    unauthorized: () => "Izinkan USB debugging di layar HP",
+    offline: () => "adb melihat HP tapi statusnya offline",
+    ignored: () => "Tidak ada di daftar --serial agent",
+  };
+
+  let clockOffset = 0;
+  const $ = (selector) => document.querySelector(selector);
+  const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const now = () => Date.now() / 1000 + clockOffset;
+
+  function duration(seconds) {
+    const s = Math.max(0, Math.round(seconds));
+    if (s < 60) return `${s} dtk`;
+    if (s < 3600) return `${Math.floor(s / 60)} mnt`;
+    return `${Math.floor(s / 3600)} jam ${Math.floor((s % 3600) / 60)} mnt`;
+  }
+  const since = (t) => (t ? duration(now() - t) : "-");
+  const clock = (t) => (t ? new Date(t * 1000).toLocaleTimeString("id-ID", { hour12: false }) : "-");
+  const errorText = (code) => ERRORS[code] || code;
+
+  function pill(status) {
+    const [label, tone] = STATUS[status] || [status, "tone-gray"];
+    return `<span class="pill ${tone}"><span class="dot"></span>${esc(label)}</span>`;
+  }
+
+  function detail(d) {
+    if (d.status === "busy" && d.inquiry) {
+      const i = d.inquiry;
+      return `Inquiry #${esc(i.id)} · ${esc(i.bank)} · <span class="mono">${esc(i.account)}</span> · berjalan ${since(i.started_at)}`;
+    }
+    if (d.status === "ready") return `Menunggu inquiry · siap sejak ${since(d.phase_since)}`;
+    if (d.status === "checking") return `Mengecek HP dan Flip · ${since(d.phase_since)}`;
+    if (d.status === "not_ready") return d.retry_at ? `Cek ulang otomatis pukul ${clock(d.retry_at)}` : "Menunggu cek ulang";
+    return (DETAIL[d.status] || (() => ""))();
+  }
+
+  function deviceCard(d) {
+    const [, tone] = STATUS[d.status] || ["", "tone-gray"];
+    const showError = d.last_error && !["ready", "busy", "paused", "starting"].includes(d.status) && d.last_error !== "paused";
+    const s = d.stats;
+    const heartbeat = d.heartbeat_ok === null ? "" : d.heartbeat_ok ? " · heartbeat OK" : " · heartbeat gagal";
+    const power = d.paused ? "off" : "on";
+    return `
+      <div class="device ${tone}">
+        <div class="spread">
+          <span class="serial mono">${esc(d.serial)}</span>
+          <button class="switch ${power}" data-action="${d.paused ? "resume" : "pause"}" data-serial="${esc(d.serial)}" aria-pressed="${d.paused ? "false" : "true"}">
+            <span class="knob"></span><span class="switch-label">${power.toUpperCase()}</span>
+          </button>
+        </div>
+        <div>${pill(d.status)}</div>
+        <div class="detail">${detail(d)}</div>
+        ${showError ? `<div class="error">${esc(errorText(d.last_error))}${d.failures > 1 ? ` · gagal ${esc(d.failures)}x berturut-turut` : ""}</div>` : ""}
+        <div class="counts">
+          <span><b>${esc(s.done)}</b> berhasil</span>
+          <span><b>${esc(s.account_error)}</b> ditolak Flip</span>
+          <span><b>${esc(s.device_error)}</b> error HP</span>
+        </div>
+        <div class="meta">adb: ${esc(d.adb_state || "tidak terlihat")}${heartbeat} · hasil terakhir ${clock(s.last_result_at)}</div>
+        <div class="row">
+          <button data-action="recheck" data-serial="${esc(d.serial)}" ${d.has_worker && !d.paused && d.status !== "busy" ? "" : "disabled"}>Cek ulang</button>
+        </div>
+      </div>`;
+  }
+
+  function stat(label, value, tone) {
+    return `<div class="stat ${tone || ""}"><b>${esc(value)}</b><span>${esc(label)}</span></div>`;
+  }
+
+  function render(data) {
+    clockOffset = data.now - Date.now() / 1000;
+    $("#identity").innerHTML = `<span class="mono">${esc(data.machine_id)}</span> · ${esc(data.dindapay_url)} · aktif ${since(data.started_at)}`;
+
+    const dp = data.dindapay;
+    const dindapay = dp.ok
+      ? `<span class="pill tone-green"><span class="dot"></span>dindapay terhubung</span>`
+      : dp.problem
+        ? `<span class="pill tone-red"><span class="dot"></span>dindapay: ${esc(dp.problem)}</span>`
+        : `<span class="pill tone-gray"><span class="dot"></span>dindapay belum dihubungi</span>`;
+    $("#health").innerHTML = `${dindapay}<span class="pill tone-gray">scan adb ${since(data.last_scan_at)} lalu</span>`;
+
+    $("#paused-banner").hidden = !data.all_paused;
+    $("#adb-banner").hidden = !data.adb_problem;
+    $("#adb-banner").textContent = data.adb_problem ? `adb devices gagal: ${data.adb_problem}` : "";
+
+    const c = data.counts;
+    const trouble = ["not_ready", "disconnected", "unauthorized", "offline"].reduce((sum, key) => sum + (c[key] || 0), 0);
+    $("#summary").innerHTML = [
+      stat("HP siap", c.ready || 0, "tone-green"),
+      stat("Sedang lookup", c.busy || 0, "tone-blue"),
+      stat("Mengecek", (c.checking || 0) + (c.starting || 0), "tone-amber"),
+      stat("Bermasalah", trouble, trouble ? "tone-red" : ""),
+      stat("Off", c.paused || 0, "tone-gray"),
+      stat("Berhasil", data.totals.done),
+      stat("Ditolak Flip", data.totals.account_error),
+      stat("Error HP", data.totals.device_error),
+    ].join("");
+
+    $("#devices").innerHTML = data.devices.length
+      ? data.devices.map(deviceCard).join("")
+      : `<div class="empty muted">Belum ada HP terdeteksi. Sambungkan HP dengan USB debugging nyala, atau nyalakan emulator.</div>`;
+
+    const warningsOnly = $("#warnings-only").checked;
+    $("#log").innerHTML = data.log
+      .filter((entry) => !warningsOnly || entry.level !== "INFO")
+      .map((entry) => `<tr class="${esc(entry.level)}"><td>${clock(entry.at)}</td><td>${esc(entry.message)}</td></tr>`)
+      .join("") || `<tr><td></td><td class="muted">Belum ada log</td></tr>`;
+  }
+
+  async function refresh() {
+    try {
+      const response = await fetch("/api/status", { cache: "no-store" });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      render(await response.json());
+      $("#offline").hidden = true;
+    } catch (error) {
+      $("#offline").hidden = false;
+    }
+  }
+
+  async function post(path) {
+    await fetch(path, { method: "POST", headers: { "X-Dashboard": "1" } }).catch(() => {});
+    refresh();
+  }
+
+  document.addEventListener("click", (event) => {
+    const button = event.target.closest("button[data-action], button[data-global]");
+    if (!button) return;
+    button.disabled = true;
+    if (button.dataset.global) {
+      if (button.dataset.global === "pause-all" && !confirm("Matikan semua HP? Inquiry yang sedang jalan tetap diselesaikan.")) {
+        button.disabled = false;
+        return;
+      }
+      post(`/api/${button.dataset.global}`);
+    } else {
+      post(`/api/devices/${encodeURIComponent(button.dataset.serial)}/${button.dataset.action}`);
+    }
+  });
+  $("#warnings-only").addEventListener("change", refresh);
+
+  refresh();
+  setInterval(refresh, 2000);
+</script>
+</body>
+</html>
