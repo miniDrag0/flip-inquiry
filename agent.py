@@ -199,6 +199,7 @@ class Worker(threading.Thread):
         self.phase_since = time.time()
         self.retry_at: float | None = None
         self.inquiry: dict | None = None
+        self.paused_by_console = False
 
     def stop(self) -> None:
         self.stopping.set()
@@ -274,8 +275,10 @@ class Worker(threading.Thread):
             self.send_heartbeat()
 
     def send_heartbeat(self) -> None:
+        status = 0
+        body: dict = {}
         try:
-            status, _ = self.api.heartbeat(self.serial, self.ready, self.last_error)
+            status, body = self.api.heartbeat(self.serial, self.ready, self.last_error)
             problem = None if status == 200 else f"HTTP {status}"
         except NETWORK_ERRORS as error:
             problem = str(error)
@@ -284,6 +287,19 @@ class Worker(threading.Thread):
         elif not problem and self.heartbeat_failing:
             logger.info("[%s] heartbeat pulih", self.serial)
         self.heartbeat_failing = problem is not None
+        if status == 200:
+            self.apply_console(body.get("enabled"))
+
+    def apply_console(self, enabled) -> None:
+        """On/Off di console ONX. Jeda dari dashboard lokal tidak ikut dinyalakan lagi."""
+        if enabled is False and not self.paused.is_set():
+            self.paused_by_console = True
+            self.pause()
+            logger.info("[%s] dimatikan dari console", self.serial)
+        elif enabled is True and self.paused_by_console:
+            self.paused_by_console = False
+            self.resume()
+            logger.info("[%s] dinyalakan dari console", self.serial)
 
     def set_state(self, ready: bool, last_error: str | None) -> None:
         if (ready, last_error) == (self.ready, self.last_error):
