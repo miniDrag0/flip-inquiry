@@ -47,28 +47,74 @@ EXIT_DEVICE_ERROR = 4
 
 LABELS = {
     "Simpan tujuan ini",
+    "Save this destination",
     "Catatan Transfer",
+    "Transfer Note",
+    "Top Up Note",
     "Bayar makan siang",
+    "Paying for lunch",
     "Masukkan Jumlah Transfer",
+    "Input Transfer Amount",
     "Masukkan Rekening Tujuan",
+    "Input Destination Account",
     "Nomor Rekening",
+    "Account Number",
     "Cek Rekening",
     "Cek Nomor",
+    "Check Account",
+    "Check Number",
     "Nomor E-Wallet",
+    "E-Wallet Number",
     "Masukkan Nomor E-Wallet",
+    "Input E-Wallet Number",
     "Masukkan Jumlah Top Up",
+    "Input Top Up Amount",
+    "Enter beneficiary account",
     "Selesai",
+    "Done",
     "Lanjutkan",
+    "Continue",
     "Rp",
 }
 
-# Urutan penting: pesan rekening dicek sebelum "coba lagi" karena bisa muncul bersamaan.
+HOME_TABS = ("Beranda", "Home")
+AMOUNT_TITLES = (
+    "Masukkan Jumlah Transfer",
+    "Masukkan Jumlah Top Up",
+    "Input Transfer Amount",
+    "Input Top Up Amount",
+)
+ACCOUNT_LABELS = ("Nomor Rekening", "Nomor E-Wallet", "Account Number", "E-Wallet Number")
+ACCOUNT_PREFIXES = ("nomor rekening", "nomor e-wallet", "account number", "e-wallet number")
+CHECK_LABELS = ("Cek Rekening", "Cek Nomor", "Check Account", "Check Number")
+BANK_LIST_MARKERS = (
+    "pilih bank",
+    "pilih e-wallet",
+    "choose destination bank",
+    "choose destination e-wallet",
+)
+NEW_DESTINATIONS = ("New Destination", "Tujuan Baru", "Rekening Baru", "Tambah Tujuan")
+NAME_DESC_MARKERS = (
+    "Catatan Transfer",
+    "Pastikan jumlah",
+    "Transfer Note",
+    "Top Up Note",
+    "Make sure the top up amount",
+    "Make sure the amount",
+)
+
+# Urutan penting: pesan rekening dicek sebelum "coba lagi" / "try again" karena bisa muncul bersamaan.
 SCREEN_ERRORS = (
     ("mohon tambah angkanya", "invalid_account"),
+    ("please add more numbers", "invalid_account"),
+    ("invalid account", "invalid_account"),
     ("tidak valid", "invalid_account"),
     ("tidak ditemukan", "account_not_found"),
+    ("not found", "account_not_found"),
     ("pastikan nomor rekening", "account_not_found"),
+    ("make sure the account", "account_not_found"),
     ("coba lagi", None),
+    ("try again", None),
 )
 
 serial: str | None = None
@@ -95,6 +141,7 @@ class Node:
     clickable: bool
     clazz: str
     enabled: bool = True
+    hint: str = ""
 
     @property
     def center(self) -> tuple[int, int]:
@@ -211,14 +258,49 @@ def local_dump_path() -> Path:
     return Path(tempfile.gettempdir()) / f"flip-lookup-{name}.xml"
 
 
+def nodes_from_xml(content: str) -> list[Node]:
+    start = content.find("<?xml")
+    end = content.rfind("</hierarchy>")
+    if start < 0 or end < 0:
+        raise ElementTree.ParseError("xml tidak lengkap")
+    root = ElementTree.fromstring(content[start : end + len("</hierarchy>")])
+    nodes: list[Node] = []
+    for element in root.iter("node"):
+        match = re.match(
+            r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]",
+            element.attrib.get("bounds", ""),
+        )
+        if not match:
+            continue
+        nodes.append(
+            Node(
+                text=html.unescape(element.attrib.get("text", "")),
+                desc=html.unescape(element.attrib.get("content-desc", "")),
+                bounds=tuple(int(value) for value in match.groups()),
+                clickable=element.attrib.get("clickable") == "true",
+                clazz=element.attrib.get("class", ""),
+                enabled=element.attrib.get("enabled") != "false",
+                hint=html.unescape(element.attrib.get("hint", "")),
+            )
+        )
+    return nodes
+
+
 def dump_nodes() -> list[Node]:
     last_error = "uiautomator dump gagal"
     local = local_dump_path()
     for _ in range(3):
+        # Satu panggilan exec-out menghindari dump lalu pull. Beberapa HP hanya mendukung dump ke file.
+        streamed = adb("exec-out", "uiautomator", "dump", "/dev/tty", check=False)
+        if streamed.returncode == 0 and "</hierarchy>" in streamed.stdout:
+            try:
+                return nodes_from_xml(streamed.stdout)
+            except ElementTree.ParseError as error:
+                last_error = str(error)
         result = adb("shell", "uiautomator", "dump", DUMP_REMOTE, check=False)
         output = f"{result.stdout}\n{result.stderr}"
         if "dumped to" not in output:
-            last_error = output.strip() or last_error
+            last_error = (streamed.stderr or output).strip() or last_error
             time.sleep(0.4)
             continue
         pulled = adb("pull", DUMP_REMOTE, str(local), check=False)
@@ -231,30 +313,10 @@ def dump_nodes() -> list[Node]:
         finally:
             local.unlink(missing_ok=True)
         try:
-            root = ElementTree.fromstring(content)
+            return nodes_from_xml(content)
         except ElementTree.ParseError as error:
             last_error = str(error)
             time.sleep(0.4)
-            continue
-        nodes: list[Node] = []
-        for element in root.iter("node"):
-            match = re.match(
-                r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]",
-                element.attrib.get("bounds", ""),
-            )
-            if not match:
-                continue
-            nodes.append(
-                Node(
-                    text=html.unescape(element.attrib.get("text", "")),
-                    desc=html.unescape(element.attrib.get("content-desc", "")),
-                    bounds=tuple(int(value) for value in match.groups()),
-                    clickable=element.attrib.get("clickable") == "true",
-                    clazz=element.attrib.get("class", ""),
-                    enabled=element.attrib.get("enabled") != "false",
-                )
-            )
-        return nodes
     raise AccountLookupError(last_error, "ui_dump_failed")
 
 
@@ -298,6 +360,29 @@ def find_desc(nodes: list[Node], value: str) -> Node | None:
     return next((node for node in nodes if node.desc == value and node.clickable and node.visible), None)
 
 
+def find_text_any(nodes: list[Node], values: tuple[str, ...]) -> Node | None:
+    for value in values:
+        found = find_text(nodes, value)
+        if found is not None:
+            return found
+    return None
+
+
+def find_desc_any(nodes: list[Node], values: tuple[str, ...]) -> Node | None:
+    for value in values:
+        found = find_desc(nodes, value)
+        if found is not None:
+            return found
+    return None
+
+
+def typed_text(node: Node) -> str:
+    # Hint yang tampil di kolom kosong bukan isi yang diketik pengguna.
+    if node.hint and node.text == node.hint:
+        return ""
+    return node.text
+
+
 def tap(node: Node) -> None:
     x, y = node.center
     adb("shell", "input", "tap", str(x), str(y))
@@ -318,6 +403,22 @@ def norm(value: str) -> str:
     value = re.sub(r"^rekening\s+", "", value)
     value = re.sub(r"^bank\s+", "", value)
     return value
+
+
+def bank_aliases(value: str) -> set[str]:
+    # "BRI / BRI VA" dan "CIMB/CIMB Syariah" tetap cocok dengan bri dan cimb.
+    # "BCA Syariah" tidak dipecah, supaya tidak pernah ketuker dengan BCA.
+    folded = norm(value)
+    aliases = {folded} if folded else set()
+    for part in re.split(r"\s*/\s*", folded):
+        part = part.strip()
+        if part:
+            aliases.add(part)
+    return aliases
+
+
+def same_bank(value: str, query: str) -> bool:
+    return norm(query) in bank_aliases(value)
 
 
 def row_label(nodes: list[Node], row: Node) -> str:
@@ -348,10 +449,18 @@ def match_bank_row(nodes: list[Node], bank: str) -> Node | None:
     # Hanya cocok persis supaya "BCA" tidak pernah menekan "BCA Syariah".
     # Kalau ada beberapa node, pakai yang paling kecil supaya kontainer selebar layar tidak mengalahkan kartunya.
     query = norm(bank)
-    matches = [row for row in bank_rows(nodes) if query in {norm(row.desc), norm(row_label(nodes, row))}]
+    matches = [
+        row
+        for row in bank_rows(nodes)
+        if same_bank(row.desc, query) or same_bank(row_label(nodes, row), query)
+    ]
     if not matches:
         return None
-    exact = [row for row in matches if norm(row_label(nodes, row)) == query]
+    exact = [
+        row
+        for row in matches
+        if norm(flip_bank_code(row)) == query or norm(row_label(nodes, row)) == query
+    ]
     pool = exact or matches
 
     def area(row: Node) -> int:
@@ -361,13 +470,13 @@ def match_bank_row(nodes: list[Node], bank: str) -> Node | None:
 
 
 def on_home(nodes: list[Node]) -> bool:
-    return find_text(nodes, "Transfer") is not None and find_text(nodes, "Beranda") is not None
+    return find_text(nodes, "Transfer") is not None and find_text_any(nodes, HOME_TABS) is not None
 
 
 def on_bank_list(nodes: list[Node]) -> bool:
     if not bank_rows(nodes):
         return False
-    if any("pilih bank" in node.text.casefold() for node in nodes):
+    if any(any(marker in node.text.casefold() for marker in BANK_LIST_MARKERS) for node in nodes):
         return True
     # Form yang sedang terbuka bisa masih menyimpan baris bank dari sheet sebelumnya.
     if account_label(nodes) is not None or check_button(nodes) is not None:
@@ -380,23 +489,18 @@ def is_ewallet(bank: str) -> bool:
 
 
 def account_label(nodes: list[Node]) -> Node | None:
-    exact = find_text(nodes, "Nomor Rekening") or find_text(nodes, "Nomor E-Wallet")
+    exact = find_text_any(nodes, ACCOUNT_LABELS)
     if exact is not None:
         return exact
     # BRI dan beberapa bank memakai "Nomor Rekening / Virtual Account".
-    return next((node for node in nodes if node.text.casefold().startswith("nomor rekening")), None)
+    return next((node for node in nodes if node.text.casefold().startswith(ACCOUNT_PREFIXES)), None)
 
 
 def check_button(nodes: list[Node]) -> Node | None:
-    for value in ("Cek Rekening", "Cek Nomor"):
-        found = find_desc(nodes, value)
-        if found is not None:
-            return found
-    for value in ("Cek Rekening", "Cek Nomor"):
-        found = next((node for node in nodes if node.text == value and node.clickable and node.visible), None)
-        if found is not None:
-            return found
-    return None
+    found = find_desc_any(nodes, CHECK_LABELS)
+    if found is not None:
+        return found
+    return next((node for node in nodes if node.text in CHECK_LABELS and node.clickable and node.visible), None)
 
 
 def on_account_form(nodes: list[Node]) -> bool:
@@ -410,19 +514,23 @@ def form_shows_bank(nodes: list[Node], bank: str) -> bool:
     if not on_account_form(nodes):
         return False
     query = norm(bank)
-    return any(query == norm(node.text) or query == node.desc.casefold() for node in nodes)
+    return any(same_bank(node.text, query) or same_bank(node.desc, query) for node in nodes)
 
 
 def found_title(nodes: list[Node]) -> Node | None:
-    return next((node for node in nodes if node.text.casefold().startswith("rekening tujuan ditemukan")), None)
+    prefixes = ("rekening tujuan ditemukan", "destination account found", "account found")
+    return next((node for node in nodes if node.text.casefold().startswith(prefixes)), None)
 
 
 def on_amount_screen(nodes: list[Node]) -> bool:
-    return (
-        find_text(nodes, "Masukkan Jumlah Transfer") is not None
-        or find_text(nodes, "Masukkan Jumlah Top Up") is not None
-        or found_title(nodes) is not None
-    )
+    return find_text_any(nodes, AMOUNT_TITLES) is not None or found_title(nodes) is not None
+
+
+def new_destination(nodes: list[Node]) -> Node | None:
+    found = find_desc_any(nodes, NEW_DESTINATIONS)
+    if found is not None:
+        return found
+    return next((node for node in nodes if node.text in NEW_DESTINATIONS and node.clickable and node.visible), None)
 
 
 def transfer_button(nodes: list[Node]) -> Node:
@@ -460,6 +568,17 @@ def looks_like_flip(nodes: list[Node]) -> bool:
     )
 
 
+def favorites_for(nodes: list[Node], ewallet: bool) -> bool:
+    """Layar tujuan favorit, sebelum daftar bank atau e-wallet dibuka."""
+    # Form dan layar jumlah masih menyisakan teks favorit di belakang sheet. Itu bukan daftar yang bisa ditekan.
+    if on_account_form(nodes) or on_amount_screen(nodes) or new_destination(nodes) is None or on_bank_list(nodes):
+        return False
+    blob = " ".join(node.text for node in nodes).casefold()
+    if ewallet:
+        return "favorite e-wallet" in blob or "e-wallet favorit" in blob or "search name, e-wallet" in blob
+    return "favorite destination" in blob or "tujuan favorit" in blob or "search name, bank" in blob
+
+
 def list_matches(nodes: list[Node], ewallet: bool) -> bool:
     if not on_bank_list(nodes):
         return False
@@ -493,7 +612,21 @@ def open_destination_list(nodes: list[Node], ewallet: bool) -> list[Node]:
     button = find_desc(nodes, choice)
     assert button is not None
     tap(button)
-    return wait_nodes(lambda current: list_matches(current, ewallet), 8, "daftar e-wallet" if ewallet else "daftar bank", settle=0.45)
+    label = "daftar e-wallet" if ewallet else "daftar bank"
+    nodes = wait_nodes(
+        lambda current: list_matches(current, ewallet) or new_destination(current) is not None,
+        8,
+        label,
+        settle=0.45,
+    )
+    # Flip berbahasa Inggris menampilkan tujuan favorit dulu. Daftar bank ada di balik "New Destination".
+    if list_matches(nodes, ewallet):
+        return nodes
+    button = new_destination(nodes)
+    assert button is not None
+    log("Membuka tujuan baru...")
+    tap(button)
+    return wait_nodes(lambda current: list_matches(current, ewallet), 8, label, settle=0.45)
 
 
 def open_bank_list(nodes: list[Node]) -> list[Node]:
@@ -508,11 +641,23 @@ def scroll_bank_list() -> list[Node]:
 
 def search_field(nodes: list[Node]) -> Node | None:
     edits = [node for node in nodes if node.clazz.endswith("EditText") and node.visible]
+    # Kolom cari di layar tujuan favorit tetap ada di pohon UI di belakang sheet bank.
+    edits = [
+        node
+        for node in edits
+        if not (node.hint or node.text).casefold().startswith(("search name", "cari nama"))
+    ]
     label = account_label(nodes)
     if label is not None:
         edits = [node for node in edits if node.bounds[3] <= label.bounds[1]]
     if not edits:
         return None
+    rows = bank_rows(nodes)
+    if rows:
+        top = min(row.bounds[1] for row in rows)
+        above = [node for node in edits if node.bounds[1] < top]
+        if above:
+            return max(above, key=lambda node: node.bounds[1])
     return min(edits, key=lambda node: node.bounds[1])
 
 
@@ -526,9 +671,12 @@ def search_bank(bank: str, nodes: list[Node]) -> list[Node] | None:
         return None
     tap(field)
     time.sleep(0.12)
-    # Kolom cari tidak selalu melaporkan isinya, jadi sisa kata sebelumnya dihapus dulu.
-    clears = "; ".join("input keyevent 67; sleep 0.02" for _ in range(12))
-    adb("shell", f"{clears}; input text {query}")
+    # Kolom yang masih menampilkan hint tidak perlu dihapus. Menghapus 12 ketukan menambah sekitar 2 detik.
+    if typed_text(field):
+        clears = "; ".join("input keyevent 67; sleep 0.02" for _ in range(12))
+        adb("shell", f"{clears}; input text {query}")
+    else:
+        adb("shell", "input", "text", query)
     row = None
     nodes = []
     for pause in (0.45, 0.35):
@@ -552,9 +700,25 @@ def search_bank(bank: str, nodes: list[Node]) -> list[Node] | None:
         return wait_nodes(lambda current: form_shows_bank(current, bank), 6, "form nomor rekening", settle=0.45)
 
 
+def open_bank_row(bank: str, nodes: list[Node]) -> list[Node] | None:
+    row = match_bank_row(nodes, bank)
+    if row is None:
+        return None
+    tap(row)
+    return wait_nodes(lambda current: form_shows_bank(current, bank), 5, "form nomor rekening", settle=0.35)
+
+
 def select_bank(bank: str, nodes: list[Node] | None = None) -> list[Node]:
     log(f"Memilih {bank}...")
     nodes = nodes or dump_nodes()
+    # Bank populer sudah ada di layar. Mencari lagi menambah ketukan dan dua kali baca UI.
+    if match_bank_row(nodes, bank) is not None:
+        try:
+            opened = open_bank_row(bank, nodes)
+            if opened is not None:
+                return opened
+        except AccountLookupError:
+            nodes = dump_nodes()
     found = search_bank(bank, nodes)
     if found is not None:
         return found
@@ -636,24 +800,25 @@ def enter_account(account: str, nodes: list[Node] | None = None) -> list[Node]:
     log("Mengisi nomor rekening...")
     nodes = nodes or dump_nodes()
     field = account_field(nodes)
-    if field.text == account:
+    current = typed_text(field)
+    if current == account:
         return nodes
     keys = keypad(nodes)
     points: list[tuple[int, int, float]] = []
-    clearer = clear_button(nodes, field) if field.text else None
+    clearer = clear_button(nodes, field) if current else None
     if clearer is not None:
         x, y = clearer.center
         points.append((x, y, 0.3))
     else:
         delete = keys["delete"].center
-        points.extend((delete[0], delete[1], 0.06) for _ in field.text)
+        points.extend((delete[0], delete[1], 0.06) for _ in current)
     for digit in account:
         x, y = keys[digit].center
-        points.append((x, y, 0.12))
+        points.append((x, y, 0.08))
     tap_points(points)
 
     nodes = dump_nodes()
-    typed = account_field(nodes).text
+    typed = typed_text(account_field(nodes))
     if typed == account:
         return nodes
 
@@ -666,7 +831,7 @@ def enter_account(account: str, nodes: list[Node] | None = None) -> list[Node]:
         points.append((x, y, 0.18))
     tap_points(points)
     nodes = dump_nodes()
-    typed = account_field(nodes).text
+    typed = typed_text(account_field(nodes))
     if typed != account:
         raise AccountLookupError("Nomor rekening yang terisi tidak sama dengan yang diminta.", "typing_mismatch")
     return nodes
@@ -688,17 +853,14 @@ def looks_like_person(value: str) -> bool:
 
 
 def owner_name(nodes: list[Node]) -> str:
-    for pattern in (r",\s*(.+?),\s*Catatan Transfer", r",\s*(.+?),\s*Pastikan jumlah"):
+    for marker in NAME_DESC_MARKERS:
+        pattern = rf",\s*(.+?),\s*{re.escape(marker)}"
         for node in nodes:
             match = re.search(pattern, node.desc)
             if match and looks_like_person(match.group(1)):
                 return short_name(match.group(1))
 
-    title = (
-        find_text(nodes, "Masukkan Jumlah Transfer")
-        or find_text(nodes, "Masukkan Jumlah Top Up")
-        or found_title(nodes)
-    )
+    title = find_text_any(nodes, AMOUNT_TITLES) or found_title(nodes)
     if title is None:
         raise AccountLookupError("Nama pemilik tidak ketemu.", "name_not_found")
     for node in nodes:
@@ -748,16 +910,28 @@ def prepare_list(ewallet: bool) -> list[Node]:
         ensure_unlocked()
         nodes = cold_start()
     choice = "Tombol Transfer E-Wallet" if ewallet else "Tombol Transfer Rekening Bank"
-    for _ in range(3):
+    label = "daftar e-wallet" if ewallet else "daftar bank"
+    for _ in range(4):
+        if on_account_form(nodes) or on_amount_screen(nodes):
+            adb("shell", "input keyevent KEYCODE_BACK", check=False)
+            nodes = wait_nodes(lambda current: True, 4, "kembali", settle=0.3)
+            continue
         if list_matches(nodes, ewallet):
             return nodes
+        if favorites_for(nodes, ewallet):
+            log("Membuka tujuan baru...")
+            tap(new_destination(nodes))
+            return wait_nodes(lambda current: list_matches(current, ewallet), 8, label, settle=0.45)
         if on_home(nodes) or find_desc(nodes, choice) is not None:
             return open_destination_list(nodes, ewallet)
         adb("shell", "input keyevent KEYCODE_BACK", check=False)
         nodes = wait_nodes(lambda current: True, 4, "kembali", settle=0.35)
         if not looks_like_flip(nodes):
             nodes = cold_start()
-    return open_destination_list(cold_start(), ewallet)
+            continue
+    if not (on_home(nodes) or find_desc(nodes, choice) is not None or list_matches(nodes, ewallet)):
+        nodes = cold_start()
+    return open_destination_list(nodes, ewallet)
 
 
 def leave_result() -> None:
