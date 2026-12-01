@@ -638,6 +638,8 @@ class Agent:
             worker.stop()
         for worker in workers:
             worker.join(timeout=self.settings.lookup_timeout + HTTP_TIMEOUT * RESULT_ATTEMPTS)
+        for worker in workers:
+            lookup.stop_fast_dump(worker.serial)
 
 
 def secure_url(url: str) -> bool:

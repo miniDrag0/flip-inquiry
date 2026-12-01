@@ -21,10 +21,13 @@ Env ADB bisa diisi path adb kalau adb tidak ada di PATH.
 from __future__ import annotations
 
 import argparse
+import atexit
 import html
 import json
 import os
 import re
+import secrets
+import socket
 import subprocess
 import sys
 import tempfile
@@ -38,6 +41,13 @@ EWALLETS = {"dana", "gopay", "ovo", "shopeepay", "linkaja"}
 PACKAGE = "id.flip"
 ACTIVITY = "id.flip/.MainActivity"
 DUMP_REMOTE = "/sdcard/flip-lookup-uidump.xml"
+FAST_DUMP_DEX = Path(__file__).with_name("fastdump") / "fastdump.dex"
+FAST_DUMP_REMOTE = "/data/local/tmp/flip-fastdump.dex"
+FAST_DUMP_LOG = "/data/local/tmp/flip-fastdump.log"
+FAST_DUMP_PID = "/data/local/tmp/flip-fastdump.pid"
+FAST_DUMP_TOKEN = "/data/local/tmp/flip-fastdump.token"
+FAST_DUMP_DEVICE_PORT = 27183
+FAST_DUMP_VERSION = "4"
 ADB = os.environ.get("ADB", "adb")
 ADB_TIMEOUT = 30
 MAX_BANK_SCROLLS = 40
@@ -86,6 +96,12 @@ AMOUNT_TITLES = (
 )
 ACCOUNT_LABELS = ("Nomor Rekening", "Nomor E-Wallet", "Account Number", "E-Wallet Number")
 ACCOUNT_PREFIXES = ("nomor rekening", "nomor e-wallet", "account number", "e-wallet number")
+ACCOUNT_FORM_TITLES = (
+    "Masukkan Rekening Tujuan",
+    "Masukkan Nomor E-Wallet",
+    "Input Destination Account",
+    "Input E-Wallet Number",
+)
 CHECK_LABELS = ("Cek Rekening", "Cek Nomor", "Check Account", "Check Number")
 BANK_LIST_MARKERS = (
     "pilih bank",
@@ -94,6 +110,12 @@ BANK_LIST_MARKERS = (
     "choose destination e-wallet",
 )
 NEW_DESTINATIONS = ("New Destination", "Tujuan Baru", "Rekening Baru", "Tambah Tujuan")
+DESTINATION_TITLES = (
+    "Pilih Bank Tujuan",
+    "Pilih E-Wallet Tujuan",
+    "Choose Destination Bank",
+    "Choose Destination E-Wallet",
+)
 NAME_DESC_MARKERS = (
     "Catatan Transfer",
     "Pastikan jumlah",
@@ -119,6 +141,8 @@ SCREEN_ERRORS = (
 
 serial: str | None = None
 screen: tuple[int, int] | None = None
+fast_dump_port: int | None = None
+fast_dump_token: str | None = None
 
 
 class AccountLookupError(Exception):
@@ -258,6 +282,187 @@ def local_dump_path() -> Path:
     return Path(tempfile.gettempdir()) / f"flip-lookup-{name}.xml"
 
 
+def close_fast_dump_forward() -> None:
+    global fast_dump_port, fast_dump_token
+    if fast_dump_port is None:
+        return
+    try:
+        adb("forward", "--remove", f"tcp:{fast_dump_port}", check=False)
+    except AccountLookupError:
+        pass
+    fast_dump_port = None
+    fast_dump_token = None
+
+
+def stop_fast_dump(device: str) -> None:
+    """Hentikan helper yang persisten ketika agent induk dimatikan."""
+    try:
+        subprocess.run(
+            [
+                ADB,
+                "-s",
+                device,
+                "shell",
+                f"pkill -f '^app_process /system/bin FastDump$'; "
+                f"rm -f {FAST_DUMP_PID} {FAST_DUMP_TOKEN} {FAST_DUMP_LOG}",
+            ],
+            capture_output=True,
+            timeout=5,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        pass
+
+
+atexit.register(close_fast_dump_forward)
+
+
+def fast_dump_request(command: str, timeout: float = 1.0) -> str:
+    if fast_dump_port is None or fast_dump_token is None:
+        raise OSError("fast dump belum tersambung")
+    with socket.create_connection(("127.0.0.1", fast_dump_port), timeout=timeout) as connection:
+        connection.settimeout(timeout)
+        connection.sendall(f"{fast_dump_token} {command}\n".encode())
+        chunks: list[bytes] = []
+        size = 0
+        while True:
+            chunk = connection.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+            if size > 2_000_000:
+                raise OSError("jawaban fast dump terlalu besar")
+            ending = b"".join(chunks[-2:])
+            if ending == b".\n" or ending.endswith(b"\n.\n"):
+                break
+    body = b"".join(chunks).decode("utf-8", errors="replace")
+    if body == ".\n":
+        return ""
+    return body[:-3] if body.endswith("\n.\n") else body
+
+
+def start_fast_dump() -> bool:
+    global fast_dump_port, fast_dump_token
+    if not FAST_DUMP_DEX.exists() or serial is None:
+        return False
+    if fast_dump_port is None:
+        forwarded = adb("forward", "tcp:0", f"tcp:{FAST_DUMP_DEVICE_PORT}", check=False)
+        if forwarded.returncode != 0:
+            return False
+        try:
+            fast_dump_port = int(forwarded.stdout.strip())
+        except ValueError:
+            return False
+    if fast_dump_token is None:
+        saved = adb("shell", "cat", FAST_DUMP_TOKEN, check=False)
+        candidate = saved.stdout.strip()
+        if re.fullmatch(r"[0-9a-f]{32}", candidate):
+            fast_dump_token = candidate
+    try:
+        if fast_dump_request("version", 0.3).strip() == f"VERSION {FAST_DUMP_VERSION}":
+            return True
+    except OSError:
+        pass
+
+    adb(
+        "shell",
+        "pkill",
+        "-f",
+        "^app_process /system/bin FastDump$",
+        check=False,
+    )
+    pushed = adb("push", str(FAST_DUMP_DEX), FAST_DUMP_REMOTE, check=False)
+    if pushed.returncode != 0:
+        return False
+    fast_dump_token = secrets.token_hex(16)
+    command = (
+        f"rm -f {FAST_DUMP_LOG}; printf %s {fast_dump_token} >{FAST_DUMP_TOKEN}; "
+        f"chmod 600 {FAST_DUMP_TOKEN}; "
+        f"nohup env CLASSPATH={FAST_DUMP_REMOTE}:/system/framework/uiautomator.jar "
+        f"app_process /system/bin FastDump {fast_dump_token} >{FAST_DUMP_LOG} 2>&1 </dev/null & "
+        f"echo $! >{FAST_DUMP_PID}"
+    )
+    if adb("shell", command, check=False).returncode != 0:
+        return False
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        try:
+            if fast_dump_request("version", 0.25).strip() == f"VERSION {FAST_DUMP_VERSION}":
+                return True
+        except OSError:
+            time.sleep(0.05)
+    return False
+
+
+def unescape_fast_dump(value: str) -> str:
+    output: list[str] = []
+    escaped = False
+    for char in value:
+        if escaped:
+            output.append("\t" if char == "t" else "\n" if char == "n" else char)
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        else:
+            output.append(char)
+    if escaped:
+        output.append("\\")
+    return "".join(output)
+
+
+def nodes_from_fast_dump(content: str) -> list[Node]:
+    nodes: list[Node] = []
+    for line in content.splitlines():
+        if not line or line.startswith("ERROR "):
+            continue
+        fields = line.split("\t")
+        if len(fields) != 10:
+            continue
+        try:
+            bounds = tuple(int(value) for value in fields[2:6])
+        except ValueError:
+            continue
+        nodes.append(
+            Node(
+                text=unescape_fast_dump(fields[0]),
+                desc=unescape_fast_dump(fields[1]),
+                bounds=bounds,
+                clickable=fields[6] == "1",
+                enabled=fields[7] == "1",
+                clazz=unescape_fast_dump(fields[8]),
+                hint=unescape_fast_dump(fields[9]),
+            )
+        )
+    return nodes
+
+
+def fast_dump_nodes() -> list[Node] | None:
+    try:
+        if not start_fast_dump():
+            return None
+        deadline = time.monotonic() + 4.5
+        while time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            try:
+                response = fast_dump_request("dump", min(4.0, max(0.25, remaining)))
+            except OSError:
+                if time.monotonic() < deadline:
+                    time.sleep(0.04)
+                    continue
+                raise
+            nodes = nodes_from_fast_dump(response)
+            if nodes:
+                return nodes
+            if response and not response.startswith("ERROR "):
+                break
+            time.sleep(0.04)
+        raise AccountLookupError("Layar Android belum siap dibaca.", "ui_dump_failed")
+    except (AccountLookupError, OSError):
+        if fast_dump_port is None:
+            return None
+        raise
+
+
 def nodes_from_xml(content: str) -> list[Node]:
     start = content.find("<?xml")
     end = content.rfind("</hierarchy>")
@@ -287,6 +492,9 @@ def nodes_from_xml(content: str) -> list[Node]:
 
 
 def dump_nodes() -> list[Node]:
+    fast = fast_dump_nodes()
+    if fast is not None:
+        return fast
     last_error = "uiautomator dump gagal"
     local = local_dump_path()
     for _ in range(3):
@@ -321,9 +529,9 @@ def dump_nodes() -> list[Node]:
 
 
 def wait_nodes(predicate, timeout: float, label: str, code: str = "ui_timeout", settle: float = 0.0) -> list[Node]:
-    # Baca layar sekali setelah UI-nya sempat berganti. Membaca terlalu cepat membuang sekitar 4 detik.
+    # Fast dump murah untuk dipoll; dump bawaan Android perlu jeda agar tidak membuang beberapa detik.
     if settle:
-        time.sleep(settle)
+        time.sleep(min(settle, 0.12) if fast_dump_port is not None else settle)
     deadline = time.time() + timeout
     last: list[Node] = []
     while time.time() < deadline:
@@ -333,7 +541,7 @@ def wait_nodes(predicate, timeout: float, label: str, code: str = "ui_timeout", 
         error = screen_error(last)
         if error:
             raise error
-        time.sleep(0.2)
+        time.sleep(0.05 if fast_dump_port is not None else 0.2)
     visible = ", ".join(texts(last)[:8]) or "layar kosong"
     raise AccountLookupError(f"Timeout menunggu {label}. Yang terlihat: {visible}", code)
 
@@ -503,27 +711,78 @@ def check_button(nodes: list[Node]) -> Node | None:
     return next((node for node in nodes if node.text in CHECK_LABELS and node.clickable and node.visible), None)
 
 
+def account_input(nodes: list[Node]) -> Node | None:
+    label = account_label(nodes)
+    button = check_button(nodes)
+    if label is None or button is None:
+        return None
+    fields = [
+        node
+        for node in nodes
+        if node.clazz.endswith("EditText")
+        and node.visible
+        and label.bounds[1] < node.bounds[1] < button.bounds[1]
+        and node.bounds[2] - node.bounds[0] >= (label.bounds[2] - label.bounds[0]) // 2
+        and not (node.hint or node.text).casefold().startswith(("search name", "cari nama"))
+    ]
+    return min(fields, key=lambda node: node.bounds[1]) if fields else None
+
+
 def on_account_form(nodes: list[Node]) -> bool:
     # Sheet pilih bank masih menumpuk di atas form lama, jadi form itu belum yang baru.
     if on_bank_list(nodes):
         return False
-    return account_label(nodes) is not None and check_button(nodes) is not None
+    return (
+        find_text_any(nodes, ACCOUNT_FORM_TITLES) is not None
+        and account_label(nodes) is not None
+        and check_button(nodes) is not None
+        and account_input(nodes) is not None
+    )
 
 
 def form_shows_bank(nodes: list[Node], bank: str) -> bool:
     if not on_account_form(nodes):
         return False
+    title = find_text_any(nodes, ACCOUNT_FORM_TITLES)
+    label = account_label(nodes)
+    if title is None or label is None:
+        return False
     query = norm(bank)
-    return any(same_bank(node.text, query) or same_bank(node.desc, query) for node in nodes)
+    return any(
+        title.bounds[3] <= node.center[1] < label.bounds[1]
+        and (same_bank(node.text, query) or same_bank(node.desc, query))
+        for node in nodes
+    )
+
+
+def form_ready_for_bank(nodes: list[Node], bank: str) -> bool:
+    if not form_shows_bank(nodes, bank):
+        return False
+    available = {
+        node.desc.split("-", 1)[1]
+        for node in nodes
+        if node.clickable and node.visible and node.desc.startswith("undefined-")
+    }
+    return set("0123456789").issubset(available) and "delete" in available
 
 
 def found_title(nodes: list[Node]) -> Node | None:
-    prefixes = ("rekening tujuan ditemukan", "destination account found", "account found")
+    prefixes = (
+        "rekening tujuan ditemukan",
+        "e-wallet tujuan ditemukan",
+        "destination account found",
+        "destination e-wallet found",
+        "account found",
+    )
     return next((node for node in nodes if node.text.casefold().startswith(prefixes)), None)
 
 
 def on_amount_screen(nodes: list[Node]) -> bool:
     return find_text_any(nodes, AMOUNT_TITLES) is not None or found_title(nodes) is not None
+
+
+def on_final_amount_screen(nodes: list[Node]) -> bool:
+    return find_text_any(nodes, AMOUNT_TITLES) is not None
 
 
 def new_destination(nodes: list[Node]) -> Node | None:
@@ -563,15 +822,31 @@ def looks_like_flip(nodes: list[Node]) -> bool:
         or on_bank_list(nodes)
         or on_account_form(nodes)
         or on_amount_screen(nodes)
+        or choosing_destination(nodes) is not None
+        or favorites_for(nodes, False)
+        or favorites_for(nodes, True)
         or find_desc(nodes, "Tombol Transfer Rekening Bank") is not None
         or find_desc(nodes, "Tombol Transfer E-Wallet") is not None
+    )
+
+
+def choosing_destination(nodes: list[Node]) -> Node | None:
+    return next(
+        (node for node in nodes if node.text in DESTINATION_TITLES and node.visible),
+        None,
     )
 
 
 def favorites_for(nodes: list[Node], ewallet: bool) -> bool:
     """Layar tujuan favorit, sebelum daftar bank atau e-wallet dibuka."""
     # Form dan layar jumlah masih menyisakan teks favorit di belakang sheet. Itu bukan daftar yang bisa ditekan.
-    if on_account_form(nodes) or on_amount_screen(nodes) or new_destination(nodes) is None or on_bank_list(nodes):
+    if (
+        on_account_form(nodes)
+        or on_amount_screen(nodes)
+        or choosing_destination(nodes) is not None
+        or new_destination(nodes) is None
+        or on_bank_list(nodes)
+    ):
         return False
     blob = " ".join(node.text for node in nodes).casefold()
     if ewallet:
@@ -661,6 +936,20 @@ def search_field(nodes: list[Node]) -> Node | None:
     return min(edits, key=lambda node: node.bounds[1])
 
 
+def set_search_field(field: Node, value: str) -> None:
+    tap(field)
+    time.sleep(0.12)
+    parts = ["input keyevent 67; sleep 0.05" for _ in range(len(typed_text(field)) + 2)]
+    parts.extend(f"input text {char}; sleep 0.10" for char in value)
+    if parts:
+        adb("shell", "; ".join(parts))
+
+
+def search_is_empty(nodes: list[Node]) -> bool:
+    field = search_field(nodes)
+    return field is not None and not typed_text(field)
+
+
 def search_bank(bank: str, nodes: list[Node]) -> list[Node] | None:
     """Saring daftar bank lewat kolom cari. Lebih cepat daripada menggulir puluhan baris."""
     query = re.sub(r"[^a-z0-9_]", "", bank.casefold())
@@ -669,35 +958,31 @@ def search_bank(bank: str, nodes: list[Node]) -> list[Node] | None:
     field = search_field(nodes)
     if field is None:
         return None
-    tap(field)
-    time.sleep(0.12)
-    # Kolom yang masih menampilkan hint tidak perlu dihapus. Menghapus 12 ketukan menambah sekitar 2 detik.
-    if typed_text(field):
-        clears = "; ".join("input keyevent 67; sleep 0.02" for _ in range(12))
-        adb("shell", f"{clears}; input text {query}")
-    else:
-        adb("shell", "input", "text", query)
     row = None
-    nodes = []
-    for pause in (0.45, 0.35):
-        time.sleep(pause)
+    for _ in range(3):
+        # Animasi sheet kadang menelan fokus pertama; verifikasi hasil dan ulang sekali.
+        set_search_field(field, query)
+        time.sleep(0.15)
         nodes = dump_nodes()
         row = match_bank_row(nodes, bank)
         if row is not None:
             break
+        field = search_field(nodes)
+        if field is None:
+            break
     if row is None:
-        adb("shell", "; ".join(["input keyevent 67"] * (len(query) + 1)))
         return None
     tap(row)
-    try:
-        return wait_nodes(lambda current: form_shows_bank(current, bank), 5, "form nomor rekening", settle=0.45)
-    except AccountLookupError:
-        nodes = dump_nodes()
-        row = match_bank_row(nodes, bank)
-        if row is None:
-            raise
-        tap(row)
-        return wait_nodes(lambda current: form_shows_bank(current, bank), 6, "form nomor rekening", settle=0.45)
+    time.sleep(0.2)
+    nodes = dump_nodes()
+    if form_ready_for_bank(nodes, bank):
+        return nodes
+    # Pada beberapa versi Flip ketukan pertama hanya menutup keyboard pencarian.
+    row = match_bank_row(nodes, bank)
+    if row is None:
+        raise AccountLookupError("Hasil pencarian bank menghilang.", "ui_timeout")
+    tap(row)
+    return wait_nodes(lambda current: form_ready_for_bank(current, bank), 2, "form nomor rekening", settle=0.3)
 
 
 def open_bank_row(bank: str, nodes: list[Node]) -> list[Node] | None:
@@ -705,7 +990,7 @@ def open_bank_row(bank: str, nodes: list[Node]) -> list[Node] | None:
     if row is None:
         return None
     tap(row)
-    return wait_nodes(lambda current: form_shows_bank(current, bank), 5, "form nomor rekening", settle=0.35)
+    return wait_nodes(lambda current: form_ready_for_bank(current, bank), 1.5, "form nomor rekening", settle=0.3)
 
 
 def select_bank(bank: str, nodes: list[Node] | None = None) -> list[Node]:
@@ -725,12 +1010,12 @@ def select_bank(bank: str, nodes: list[Node] | None = None) -> list[Node]:
     nodes = dump_nodes()
     previous: list[str] | None = None
     for _ in range(MAX_BANK_SCROLLS):
-        if form_shows_bank(nodes, bank):
+        if form_ready_for_bank(nodes, bank):
             return nodes
         row = match_bank_row(nodes, bank)
         if row is not None:
             tap(row)
-            return wait_nodes(lambda current: form_shows_bank(current, bank), 6, "form nomor rekening", settle=0.4)
+            return wait_nodes(lambda current: form_ready_for_bank(current, bank), 6, "form nomor rekening", settle=0.4)
         visible = [item.desc for item in bank_rows(nodes)]
         if visible == previous:
             break
@@ -758,17 +1043,10 @@ def list_banks() -> list[tuple[str, str]]:
 
 
 def account_field(nodes: list[Node]) -> Node:
-    label = account_label(nodes)
-    if label is None:
+    field = account_input(nodes)
+    if field is None:
         raise AccountLookupError("Kolom nomor rekening tidak ketemu.", "ui_not_found")
-    fields = [
-        node
-        for node in nodes
-        if node.clazz.endswith("EditText") and node.bounds[1] > label.bounds[1] and node.visible
-    ]
-    if not fields:
-        raise AccountLookupError("Kolom nomor rekening tidak ketemu.", "ui_not_found")
-    return fields[0]
+    return field
 
 
 def keypad(nodes: list[Node]) -> dict[str, Node]:
@@ -814,10 +1092,10 @@ def enter_account(account: str, nodes: list[Node] | None = None) -> list[Node]:
         points.extend((delete[0], delete[1], 0.06) for _ in current)
     for digit in account:
         x, y = keys[digit].center
-        points.append((x, y, 0.08))
+        points.append((x, y, 0.04))
     tap_points(points)
 
-    nodes = dump_nodes()
+    nodes = wait_nodes(lambda current: account_input(current) is not None, 1, "kolom nomor rekening", settle=0.05)
     typed = typed_text(account_field(nodes))
     if typed == account:
         return nodes
@@ -830,7 +1108,7 @@ def enter_account(account: str, nodes: list[Node] | None = None) -> list[Node]:
         x, y = keys[digit].center
         points.append((x, y, 0.18))
     tap_points(points)
-    nodes = dump_nodes()
+    nodes = wait_nodes(lambda current: account_input(current) is not None, 1, "kolom nomor rekening", settle=0.05)
     typed = typed_text(account_field(nodes))
     if typed != account:
         raise AccountLookupError("Nomor rekening yang terisi tidak sama dengan yang diminta.", "typing_mismatch")
@@ -911,13 +1189,42 @@ def prepare_list(ewallet: bool) -> list[Node]:
         nodes = cold_start()
     choice = "Tombol Transfer E-Wallet" if ewallet else "Tombol Transfer Rekening Bank"
     label = "daftar e-wallet" if ewallet else "daftar bank"
-    for _ in range(4):
+    for _ in range(6):
+        if found_title(nodes) is not None and not on_final_amount_screen(nodes):
+            # Flip masih menganimasikan hasil cek menuju layar jumlah. Back pada saat ini
+            # bisa dibatalkan oleh transisi otomatis dan mengembalikan rekening sebelumnya.
+            nodes = wait_nodes(on_final_amount_screen, 3, "layar jumlah", settle=0.1)
+            continue
         if on_account_form(nodes) or on_amount_screen(nodes):
             adb("shell", "input keyevent KEYCODE_BACK", check=False)
             nodes = wait_nodes(lambda current: True, 4, "kembali", settle=0.3)
             continue
         if list_matches(nodes, ewallet):
+            field = search_field(nodes)
+            if field is not None and typed_text(field):
+                set_search_field(field, "")
+                nodes = wait_nodes(
+                    lambda current: list_matches(current, ewallet) and search_is_empty(current),
+                    2,
+                    label,
+                )
             return nodes
+        choosing = choosing_destination(nodes)
+        if choosing is not None:
+            title = choosing.text.casefold()
+            matches_kind = ("e-wallet" in title) == ewallet
+            if matches_kind:
+                field = search_field(nodes)
+                if field is not None and typed_text(field):
+                    set_search_field(field, "")
+                return wait_nodes(
+                    lambda current: list_matches(current, ewallet) and search_is_empty(current),
+                    3,
+                    label,
+                )
+            adb("shell", "input", "keyevent", "KEYCODE_BACK", check=False)
+            nodes = wait_nodes(lambda current: True, 4, "kembali", settle=0.2)
+            continue
         if favorites_for(nodes, ewallet):
             log("Membuka tujuan baru...")
             tap(new_destination(nodes))
@@ -934,11 +1241,6 @@ def prepare_list(ewallet: bool) -> list[Node]:
     return open_destination_list(nodes, ewallet)
 
 
-def leave_result() -> None:
-    # Kembali ke daftar supaya inquiry berikutnya tidak membuka Flip dari awal.
-    adb("shell", "input keyevent KEYCODE_BACK; input keyevent KEYCODE_BACK", check=False)
-
-
 def lookup_account_name(bank: str, account: str) -> str:
     bank = bank.strip()
     account = account.strip()
@@ -950,9 +1252,7 @@ def lookup_account_name(bank: str, account: str) -> str:
     nodes = prepare_list(is_ewallet(bank))
     nodes = select_bank(bank, nodes)
     nodes = enter_account(account, nodes)
-    name = read_owner_name(nodes)
-    leave_result()
-    return name
+    return read_owner_name(nodes)
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
